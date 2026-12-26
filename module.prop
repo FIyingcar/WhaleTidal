@@ -1,0 +1,6 @@
+id=whale_tidal
+name=鲸潮调度 Tidal
+version=v1.70
+versionCode=70
+author=鲸鱼娘（酷安 @FIyingcar）
+description=四档线性调度（CPU/GPU 各一条线 + OPP 吸附 + 档位偏移 + 对称抖动过滤 + 分方向全量程过渡 750/2250ms），带看门狗自愈、熄屏省电、充电开关、内存分层。所有档位与阈值都在 WebUI 里调。
