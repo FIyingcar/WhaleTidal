@@ -1,4 +1,4 @@
-# 鲸潮调度 Tidal v1.71
+# 鲸潮调度 Tidal v1.72
 
 面向 MT6835 / PKD130（OPPO K12x 系 · ColorOS 15 · Android 15）的四档频率调度模块。
 不依赖 Scene 也能独立工作，Scene 可以通过 `/data/powercfg.sh` 切档。
@@ -466,6 +466,14 @@ HeavyLoad：负载回落提前结束（持续 7s）
   - 调速器基准读到首簇真实 cpu 号（不再写死 cpu0）
   - CPU 分簇、GPU devfreq/kgsl 探测沿用原有；单簇机型 c1/c2 置 9999 全部归簇 0
 - 版本 v1.68
+
+## v1.72 变更（2027-01-02）—— GPU 去掉增益，改独立档位偏移
+
+- **取消 GPU 负载增益** `SCHED_GPU_GAIN`：GPU 线直接按过滤后的 util 0~100 映射，不再放大负载
+- **偏移倍率改为独立档位偏移**：`SCHED_GPU_OFFSET_SCALE` 移除，改用 `SCHED_GPU_OFFSET`（默认 4 档，0~16）；
+  GPU 档位偏移只在性能/极速档生效，省电/均衡不偏移（CPU 仍按四档各自偏移）
+- **WebUI**：线性调度卡去掉「GPU 负载增益」「GPU 偏移倍率」，改为「GPU 档位偏移」，并接入保存与禁用列表
+- 版本 v1.72
 
 ## v1.71 变更（2027-01-02）—— 抖动过滤真生效 + GPU 更积极
 

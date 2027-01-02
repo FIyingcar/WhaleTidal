@@ -63,8 +63,7 @@ load_conf() {
     SCHED_CLAMP_MIN=256
     SCHED_FILTER=3          # 抖动过滤强度 0~10（0=直通；越大越平滑，见 pg_filt）
     SCHED_GPU_FILTER=2      # GPU 独立过滤强度 0~10（GPU 占空比变化快，默认比 CPU 轻）
-    SCHED_GPU_GAIN=120      # GPU 负载增益 %（映射前负载 = min(100, 负载×增益/100)，100~160）
-    SCHED_GPU_OFFSET_SCALE=4 # GPU 档位偏移倍率 1~6（GPU OPP 档位密，按 CPU 偏移×倍率放大）
+    SCHED_GPU_OFFSET=4      # GPU 档位偏移 0~16（只在性能/极速档生效；省电/均衡不偏移）
     SCHED_SLEW_MS=750       # 快方向全量程过渡（ms）：性能/极速升频、省电/均衡降频
     SCHED_SLEW_SLOW_MS=2250 # 慢方向全量程过渡（ms）：省电/均衡升频、性能/极速降频
     SCHED_POWERSAVE_STEP=-2
@@ -182,12 +181,8 @@ load_conf() {
     [ "$SCHED_SLEW_SLOW_MS" -gt 30000 ] && SCHED_SLEW_SLOW_MS=30000
     case "$SCHED_GPU_FILTER" in ''|*[!0-9]*) SCHED_GPU_FILTER=2 ;; esac
     [ "$SCHED_GPU_FILTER" -gt 10 ] && SCHED_GPU_FILTER=10
-    case "$SCHED_GPU_GAIN" in ''|*[!0-9]*) SCHED_GPU_GAIN=120 ;; esac
-    [ "$SCHED_GPU_GAIN" -lt 100 ] && SCHED_GPU_GAIN=100
-    [ "$SCHED_GPU_GAIN" -gt 160 ] && SCHED_GPU_GAIN=160
-    case "$SCHED_GPU_OFFSET_SCALE" in ''|*[!0-9]*) SCHED_GPU_OFFSET_SCALE=4 ;; esac
-    [ "$SCHED_GPU_OFFSET_SCALE" -lt 1 ] && SCHED_GPU_OFFSET_SCALE=1
-    [ "$SCHED_GPU_OFFSET_SCALE" -gt 6 ] && SCHED_GPU_OFFSET_SCALE=6
+    case "$SCHED_GPU_OFFSET" in ''|*[!0-9]*) SCHED_GPU_OFFSET=4 ;; esac
+    [ "$SCHED_GPU_OFFSET" -gt 16 ] && SCHED_GPU_OFFSET=16
     # 档位偏移允许负数（负数=向下档）；非法值回 0，超范围裁到 ±6 档
     for _k in SCHED_POWERSAVE_STEP SCHED_BALANCE_STEP SCHED_PERFORMANCE_STEP SCHED_FAST_STEP; do
         eval "_sv=\$$_k"
@@ -1663,7 +1658,7 @@ pg_screen_tick() {
 #   滑行：快方向用 SCHED_SLEW_MS、慢方向用 SCHED_SLEW_SLOW_MS（慢方向随档位，见 pg_mode_offset），
 #         每拍 4 个子步逐档推进并写频（按真实间隔算步长），升降都能看到台阶
 #   load_hist 每拍记一行 6 值：簇0瞬时 簇1瞬时 GPU瞬时 | 簇0过滤 簇1过滤 GPU过滤
-#   SCHED_FILTER=0..10（0=直通；死区+慢道 EMA+≥30 大跳变快道）；GPU 另有 SCHED_GPU_FILTER/GAIN/OFFSET_SCALE
+#   SCHED_FILTER=0..10（0=直通；死区+慢道 EMA+≥30 大跳变快道）；GPU 另有 SCHED_GPU_FILTER 与 SCHED_GPU_OFFSET（仅性能/极速生效）
 # ============================================================
 pg_sched_tick() {
     # 熄屏检测放最前面：它不受"有没有 cpufreq / GPU 节点"限制
@@ -1804,23 +1799,18 @@ pg_sched_tick() {
         [ "$_gf" -gt 10 ] && _gf=10
         pg_filt "$PG_GPU_LOAD" "$_graw" "$_gf" G; PG_GPU_LOAD=$PG_F
         if [ -n "$PG_GPU_OPPS" ]; then
-            # GPU 更积极的两处补偿：
-            #   1) 负载增益：util 是占空比，频率越高占空比越低，形成负反馈；
-            #      映射前把负载放大 SCHED_GPU_GAIN%（默认 120），同占空比给更高频。
-            #   2) 偏移倍率：GPU OPP 有 43 档（步进 10~25MHz），CPU 那样 ±1~2 档
-            #      在 GPU 上几乎没位移；按 SCHED_GPU_OFFSET_SCALE（默认 4）放大。
-            _gg=${SCHED_GPU_GAIN:-120}
-            case "$_gg" in ''|*[!0-9]*) _gg=120 ;; esac
-            [ "$_gg" -lt 100 ] && _gg=100
-            [ "$_gg" -gt 160 ] && _gg=160
-            _gl=$(( PG_GPU_LOAD * _gg / 100 ))
-            [ "$_gl" -gt 100 ] && _gl=100
-            _gs=${SCHED_GPU_OFFSET_SCALE:-4}
-            case "$_gs" in ''|*[!0-9]*) _gs=4 ;; esac
-            [ "$_gs" -lt 1 ] && _gs=1
-            [ "$_gs" -gt 6 ] && _gs=6
-            _goff=$(( PG_OFF * _gs ))
-            pg_line_pick "$_gl" "$PG_GPU_OPPS" "$_goff" "$PG_TIE"
+            # GPU 线不做负载放大，直接按过滤后的 util 0~100 映射；
+            # 档位偏移是 GPU 自己的独立项 SCHED_GPU_OFFSET（默认 4 档），
+            # 只在性能/极速档生效，省电/均衡不偏移。
+            _goff=0
+            case "$PG_MODE" in
+                performance|fast)
+                    _goff=${SCHED_GPU_OFFSET:-4}
+                    case "$_goff" in ''|*[!0-9]*) _goff=4 ;; esac
+                    [ "$_goff" -gt 16 ] && _goff=16
+                    ;;
+            esac
+            pg_line_pick "$PG_GPU_LOAD" "$PG_GPU_OPPS" "$_goff" "$PG_TIE"
             [ -n "$PG_V" ] && { _tgg=$PG_I; _tng=$PG_N; }
         fi
     fi
