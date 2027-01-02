@@ -959,7 +959,7 @@ PG_LOAD0=; PG_LOAD1=; PG_LOAD2=      # 各 CPU 簇（大中小核簇）过滤后
 PG_CPU_RAW0=0; PG_CPU_RAW1=0; PG_CPU_RAW2=0   # 各簇瞬时负载（波形用）
 PG_GPU_LOAD=; PG_GPU_RAW=0           # GPU 过滤后 / 瞬时负载（三拍中值）
 PG_GRAW_A=; PG_GRAW_B=                   # GPU 原始采样前两拍（中值过滤用）
-PG_FAST_0=0; PG_FAST_1=0; PG_FAST_2=0; PG_FAST_G=0   # 各通道过滤快道状态（大跳变加速用）
+PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0   # 各通道连续同向趋势计数（带符号）
 PG_GPU_UTIL_SRC=                     # GPU 负载节点（探测：MTK GED / 高通 kgsl 等）
 PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=   # 各 CPU 簇 / GPU 当前滑行档索引
 PG_MODE=; PG_OFF=0; PG_TIE=low; PG_SLOWDIR=up; PG_LAST_MS=
@@ -1237,38 +1237,44 @@ pg_cpu_lock() {   # $1=集群成员  $2=目标频率（已 snap 到 OPP）
 #   每 0.3s 一拍内拆 4 个子步推进（按真实间隔推进），升降都能看到逐档台阶。
 #   负载历史波形逐拍记录在 run/load_hist，供 WebUI 示波器预览。
 # ============================================================
-# 抖动过滤（升降对称，强度由 F=SCHED_FILTER 0~10 控制）：
+# 抖动过滤（升降完全对称、缓升缓降，强度由 F=SCHED_FILTER 0~10 控制）：
 #   F=0 直通；F 越大越平滑。
-#   死区 dead = (F+1)/3：|本次-旧| ≤ dead 的微小纹波原样吃掉不跟（F=10 时 ±3% 内不动）
-#   大跳变（|Δ| ≥ 30，切应用/游戏加载这类真实阶跃）或已在快道中：
-#       走快道 (旧 + 3×新)/4，每拍吃掉 3/4 差距，两三拍到位不被过滤拖死
-#   其余（dead < |Δ| < 30）：慢道 EMA (旧×F + 新)/(F+1) 四舍五入，F=10 时每拍只挪 1/11
-#   每通道各自记快道状态 PG_FAST_<通道>，见 pg_filt 第 4 个参数。
+#   死区 dead = (F+1)/3：|本次-旧| ≤ dead 的微小纹波不跟（F=10 时 ±3% 内不动）
+#   其余无论幅度多大都走同一档 EMA (旧×F + 新)/(F+1) 四舍五入——不再有「大跳变走快道」，
+#   剧烈抖动（20↔85 来回）也只按 1/11 慢慢挪，不会一拍一个尖峰。
+#   只有「连续同向 ≥5 拍」的持续变化（真实升/降负载）才逐步加速：
+#       有效权重 F//3（F=10→3，每拍 ~1/4 差距），回到抖动/持平立即复位到 F。
+#   每通道一个带符号趋势计数 PG_TRD_<通道>：正=连续上升拍数，负=连续下降拍数。
 pg_filt() {   # $1=上一次过滤值(可空)  $2=本拍瞬时值  $3=F(0=直通)  $4=通道标记(0/1/2/G) → PG_F
     _rv=$2
     case "$_rv" in ''|*[!0-9]*) _rv=0 ;; esac
     [ "$_rv" -gt 100 ] && _rv=100
     _ch=${4:-X}
-    if [ -z "$1" ]; then PG_F=$_rv; eval "PG_FAST_$_ch=0"; return 0; fi
+    if [ -z "$1" ]; then PG_F=$_rv; eval "PG_TRD_$_ch=0"; return 0; fi
     _fw=${3:-3}
     case "$_fw" in ''|*[!0-9]*) _fw=3 ;; esac
-    if [ "$_fw" -le 0 ]; then PG_F=$_rv; eval "PG_FAST_$_ch=0"; return 0; fi
+    if [ "$_fw" -le 0 ]; then PG_F=$_rv; eval "PG_TRD_$_ch=0"; return 0; fi
     [ "$_fw" -gt 10 ] && _fw=10
-    _fd=$(( _rv - $1 )); [ "$_fd" -lt 0 ] && _fd=$(( -_fd ))
     _dead=$(( (_fw + 1) / 3 ))
-    eval "_fast=\${PG_FAST_$_ch:-0}"
+    eval "_trd=\${PG_TRD_$_ch:-0}"
+    _fd=$(( _rv - $1 )); [ "$_fd" -lt 0 ] && _fd=$(( -_fd ))
     if [ "$_fd" -le "$_dead" ]; then
-        PG_F=$1; _fast=0
-    elif [ "$_fd" -ge 30 ] || [ "$_fast" = "1" ]; then
-        PG_F=$(( ($1 + _rv * 3 + 2) / 4 ))
-        _nd=$(( _rv - PG_F )); [ "$_nd" -lt 0 ] && _nd=$(( -_nd ))
-        if [ "$_nd" -le "$_dead" ]; then _fast=0; else _fast=1; fi
+        # 死区：小纹波直接忽略，趋势清零
+        PG_F=$1; _trd=0
     else
-        PG_F=$(( ($1 * _fw + _rv + (_fw + 1) / 2) / (_fw + 1) ))
-        _fast=0
+        if [ "$_rv" -gt "$1" ]; then
+            [ "$_trd" -gt 0 ] && _trd=$(( _trd + 1 )) || _trd=1
+        else
+            [ "$_trd" -lt 0 ] && _trd=$(( _trd - 1 )) || _trd=-1
+        fi
+        _fe=$_fw
+        if [ "$_trd" -ge 5 ] || [ "$_trd" -le -5 ]; then
+            _fe=$(( _fw / 3 )); [ "$_fe" -lt 1 ] && _fe=1
+        fi
+        PG_F=$(( ($1 * _fe + _rv + (_fe + 1) / 2) / (_fe + 1) ))
+        [ "$PG_F" -gt 100 ] && PG_F=100
     fi
-    [ "$PG_F" -gt 100 ] && PG_F=100
-    eval "PG_FAST_$_ch=$_fast"
+    eval "PG_TRD_$_ch=$_trd"
     return 0
 }
 
@@ -1620,7 +1626,7 @@ pg_screen_wake() {
         echo 1 > "/sys/devices/system/cpu/cpu$_cc/online" 2>/dev/null && _cnt=$(( _cnt + 1 ))
     done
     # 唤醒后过滤/滑行状态清零：第一拍直接按当前负载落到目标
-    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=; PG_FAST_0=0; PG_FAST_1=0; PG_FAST_2=0; PG_FAST_G=0
+    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=; PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0
     PG_CPU_RAW0=0; PG_CPU_RAW1=0; PG_CPU_RAW2=0; PG_GPU_RAW=0
     log sched "亮屏恢复：$_cnt 颗小核上线，交回线性调度"
 }
@@ -1658,7 +1664,7 @@ pg_screen_tick() {
 #   滑行：快方向用 SCHED_SLEW_MS、慢方向用 SCHED_SLEW_SLOW_MS（慢方向随档位，见 pg_mode_offset），
 #         每拍 4 个子步逐档推进并写频（按真实间隔算步长），升降都能看到台阶
 #   load_hist 每拍记一行 6 值：簇0瞬时 簇1瞬时 GPU瞬时 | 簇0过滤 簇1过滤 GPU过滤
-#   SCHED_FILTER=0..10（0=直通；死区+慢道 EMA+≥30 大跳变快道）；GPU 另有 SCHED_GPU_FILTER 与 SCHED_GPU_OFFSET（仅性能/极速生效）
+#   SCHED_FILTER=0..10（0=直通；死区 + 对称慢 EMA，仅连续同向 ≥5 拍才加速）；GPU 另有 SCHED_GPU_FILTER 与 SCHED_GPU_OFFSET（仅性能/极速生效）
 # ============================================================
 pg_sched_tick() {
     # 熄屏检测放最前面：它不受"有没有 cpufreq / GPU 节点"限制

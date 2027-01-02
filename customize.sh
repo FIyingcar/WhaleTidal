@@ -6,7 +6,7 @@
 # （/data/adb/modules_update/whale_tidal），旧模块目录仍在原位。
 
 ui_print "*******************************"
-ui_print " 鲸潮 Tidal  v1.72"
+ui_print " 鲸潮 Tidal  v1.73"
 ui_print " 作者：鲸鱼娘 · 酷安 @FIyingcar"
 ui_print "*******************************"
 

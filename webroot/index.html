@@ -785,7 +785,7 @@ input:disabled,select:disabled{
         <select id="SCHED_LOG"><option value="0">关闭（推荐，少写日志）</option><option value="1">开启（调试用）</option></select>
       </div>
       <div class="field" id="f_clamp"><label>util 下限钳制（内核）</label><input type="number" id="SCHED_CLAMP_MIN" min="0" max="1024"></div>
-      <div class="hint">方向随档位：省电/均衡慢升快降；性能/极速快升慢降。过滤：F=0 直通，F 越大越平滑——≤(F+1)/3 的小纹波忽略，其余按 F 慢平滑（F=10 每拍只挪 1/11），≥30 的大跳变两三拍到位。GPU 档位偏移只在性能/极速档生效，省电/均衡不偏移。每拍 0.3 秒内分 4 子步逐档爬升。</div>
+      <div class="hint">方向随档位：省电/均衡慢升快降；性能/极速快升慢降。过滤：F=0 直通，F 越大越平滑——≤(F+1)/3 的纹波忽略，其余升降对称慢平滑（F=10 每拍只挪 1/11），剧烈来回抖动也压平；只有连续同向 ≥5 拍（真实升降负载）才逐步加速。GPU 档位偏移只在性能/极速档生效，省电/均衡不偏移。每拍 0.3 秒内分 4 子步逐档爬升。</div>
     </div>
 
     <div class="card">
