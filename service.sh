@@ -61,9 +61,12 @@ load_conf() {
     SCHED_ENABLE=1
     SCHED_DEFAULT_MODE=balance
     SCHED_CLAMP_MIN=256
-    SCHED_FILTER=3          # 抖动过滤强度 0~10：对称 EMA（0=直通不过滤，升降同权）
+    SCHED_FILTER=3          # 抖动过滤强度 0~10（0=直通；越大越平滑，见 pg_filt）
+    SCHED_GPU_FILTER=2      # GPU 独立过滤强度 0~10（GPU 占空比变化快，默认比 CPU 轻）
+    SCHED_GPU_GAIN=120      # GPU 负载增益 %（映射前负载 = min(100, 负载×增益/100)，100~160）
+    SCHED_GPU_OFFSET_SCALE=4 # GPU 档位偏移倍率 1~6（GPU OPP 档位密，按 CPU 偏移×倍率放大）
     SCHED_SLEW_MS=750       # 快方向全量程过渡（ms）：性能/极速升频、省电/均衡降频
-    SCHED_SLEW_SLOW_MS=2250 # 慢方向全量程过渡（ms）：性能/极速降频、省电/均衡升频
+    SCHED_SLEW_SLOW_MS=2250 # 慢方向全量程过渡（ms）：省电/均衡升频、性能/极速降频
     SCHED_POWERSAVE_STEP=-2
     SCHED_BALANCE_STEP=-1
     SCHED_PERFORMANCE_STEP=1
@@ -177,6 +180,14 @@ load_conf() {
     case "$SCHED_SLEW_SLOW_MS" in ''|*[!0-9]*) SCHED_SLEW_SLOW_MS=2250 ;; esac
     [ "$SCHED_SLEW_SLOW_MS" -lt 100 ] && SCHED_SLEW_SLOW_MS=100
     [ "$SCHED_SLEW_SLOW_MS" -gt 30000 ] && SCHED_SLEW_SLOW_MS=30000
+    case "$SCHED_GPU_FILTER" in ''|*[!0-9]*) SCHED_GPU_FILTER=2 ;; esac
+    [ "$SCHED_GPU_FILTER" -gt 10 ] && SCHED_GPU_FILTER=10
+    case "$SCHED_GPU_GAIN" in ''|*[!0-9]*) SCHED_GPU_GAIN=120 ;; esac
+    [ "$SCHED_GPU_GAIN" -lt 100 ] && SCHED_GPU_GAIN=100
+    [ "$SCHED_GPU_GAIN" -gt 160 ] && SCHED_GPU_GAIN=160
+    case "$SCHED_GPU_OFFSET_SCALE" in ''|*[!0-9]*) SCHED_GPU_OFFSET_SCALE=4 ;; esac
+    [ "$SCHED_GPU_OFFSET_SCALE" -lt 1 ] && SCHED_GPU_OFFSET_SCALE=1
+    [ "$SCHED_GPU_OFFSET_SCALE" -gt 6 ] && SCHED_GPU_OFFSET_SCALE=6
     # 档位偏移允许负数（负数=向下档）；非法值回 0，超范围裁到 ±6 档
     for _k in SCHED_POWERSAVE_STEP SCHED_BALANCE_STEP SCHED_PERFORMANCE_STEP SCHED_FAST_STEP; do
         eval "_sv=\$$_k"
@@ -953,6 +964,7 @@ PG_LOAD0=; PG_LOAD1=; PG_LOAD2=      # 各 CPU 簇（大中小核簇）过滤后
 PG_CPU_RAW0=0; PG_CPU_RAW1=0; PG_CPU_RAW2=0   # 各簇瞬时负载（波形用）
 PG_GPU_LOAD=; PG_GPU_RAW=0           # GPU 过滤后 / 瞬时负载（三拍中值）
 PG_GRAW_A=; PG_GRAW_B=                   # GPU 原始采样前两拍（中值过滤用）
+PG_FAST_0=0; PG_FAST_1=0; PG_FAST_2=0; PG_FAST_G=0   # 各通道过滤快道状态（大跳变加速用）
 PG_GPU_UTIL_SRC=                     # GPU 负载节点（探测：MTK GED / 高通 kgsl 等）
 PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=   # 各 CPU 簇 / GPU 当前滑行档索引
 PG_MODE=; PG_OFF=0; PG_TIE=low; PG_SLOWDIR=up; PG_LAST_MS=
@@ -1230,25 +1242,38 @@ pg_cpu_lock() {   # $1=集群成员  $2=目标频率（已 snap 到 OPP）
 #   每 0.3s 一拍内拆 4 个子步推进（按真实间隔推进），升降都能看到逐档台阶。
 #   负载历史波形逐拍记录在 run/load_hist，供 WebUI 示波器预览。
 # ============================================================
-# 抖动过滤（升降对称，不偏方向）：
-#   |本次-旧| >= 25 的真实跳变直接走快道 (旧+2×新)/3，不让过滤拖住响应；
-#   小幅抖动走 (旧×F + 本次×2)/(F+2)，F=0 直通、越大越平滑。
-#   慢升/慢降的节奏全部交给下游 pg_ramp 的分方向过渡时间，两边不再打架。
-pg_filt() {   # $1=上一次过滤值(可空)  $2=本拍瞬时值  $3=F(0=不过滤) → PG_F
+# 抖动过滤（升降对称，强度由 F=SCHED_FILTER 0~10 控制）：
+#   F=0 直通；F 越大越平滑。
+#   死区 dead = (F+1)/3：|本次-旧| ≤ dead 的微小纹波原样吃掉不跟（F=10 时 ±3% 内不动）
+#   大跳变（|Δ| ≥ 30，切应用/游戏加载这类真实阶跃）或已在快道中：
+#       走快道 (旧 + 3×新)/4，每拍吃掉 3/4 差距，两三拍到位不被过滤拖死
+#   其余（dead < |Δ| < 30）：慢道 EMA (旧×F + 新)/(F+1) 四舍五入，F=10 时每拍只挪 1/11
+#   每通道各自记快道状态 PG_FAST_<通道>，见 pg_filt 第 4 个参数。
+pg_filt() {   # $1=上一次过滤值(可空)  $2=本拍瞬时值  $3=F(0=直通)  $4=通道标记(0/1/2/G) → PG_F
     _rv=$2
     case "$_rv" in ''|*[!0-9]*) _rv=0 ;; esac
     [ "$_rv" -gt 100 ] && _rv=100
-    if [ -z "$1" ]; then PG_F=$_rv; return 0; fi
+    _ch=${4:-X}
+    if [ -z "$1" ]; then PG_F=$_rv; eval "PG_FAST_$_ch=0"; return 0; fi
     _fw=${3:-3}
     case "$_fw" in ''|*[!0-9]*) _fw=3 ;; esac
-    if [ "$_fw" -le 0 ]; then PG_F=$_rv; return 0; fi
+    if [ "$_fw" -le 0 ]; then PG_F=$_rv; eval "PG_FAST_$_ch=0"; return 0; fi
+    [ "$_fw" -gt 10 ] && _fw=10
     _fd=$(( _rv - $1 )); [ "$_fd" -lt 0 ] && _fd=$(( -_fd ))
-    if [ "$_fd" -ge 25 ]; then
-        PG_F=$(( ($1 + _rv * 2) / 3 ))
+    _dead=$(( (_fw + 1) / 3 ))
+    eval "_fast=\${PG_FAST_$_ch:-0}"
+    if [ "$_fd" -le "$_dead" ]; then
+        PG_F=$1; _fast=0
+    elif [ "$_fd" -ge 30 ] || [ "$_fast" = "1" ]; then
+        PG_F=$(( ($1 + _rv * 3 + 2) / 4 ))
+        _nd=$(( _rv - PG_F )); [ "$_nd" -lt 0 ] && _nd=$(( -_nd ))
+        if [ "$_nd" -le "$_dead" ]; then _fast=0; else _fast=1; fi
     else
-        PG_F=$(( ($1 * _fw + _rv * 2) / (_fw + 2) ))
+        PG_F=$(( ($1 * _fw + _rv + (_fw + 1) / 2) / (_fw + 1) ))
+        _fast=0
     fi
     [ "$PG_F" -gt 100 ] && PG_F=100
+    eval "PG_FAST_$_ch=$_fast"
     return 0
 }
 
@@ -1600,7 +1625,7 @@ pg_screen_wake() {
         echo 1 > "/sys/devices/system/cpu/cpu$_cc/online" 2>/dev/null && _cnt=$(( _cnt + 1 ))
     done
     # 唤醒后过滤/滑行状态清零：第一拍直接按当前负载落到目标
-    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=
+    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=; PG_FAST_0=0; PG_FAST_1=0; PG_FAST_2=0; PG_FAST_G=0
     PG_CPU_RAW0=0; PG_CPU_RAW1=0; PG_CPU_RAW2=0; PG_GPU_RAW=0
     log sched "亮屏恢复：$_cnt 颗小核上线，交回线性调度"
 }
@@ -1638,7 +1663,7 @@ pg_screen_tick() {
 #   滑行：快方向用 SCHED_SLEW_MS、慢方向用 SCHED_SLEW_SLOW_MS（慢方向随档位，见 pg_mode_offset），
 #         每拍 4 个子步逐档推进并写频（按真实间隔算步长），升降都能看到台阶
 #   load_hist 每拍记一行 6 值：簇0瞬时 簇1瞬时 GPU瞬时 | 簇0过滤 簇1过滤 GPU过滤
-#   SCHED_FILTER=0..10（0=不过滤，升降对称）
+#   SCHED_FILTER=0..10（0=直通；死区+慢道 EMA+≥30 大跳变快道）；GPU 另有 SCHED_GPU_FILTER/GAIN/OFFSET_SCALE
 # ============================================================
 pg_sched_tick() {
     # 熄屏检测放最前面：它不受"有没有 cpufreq / GPU 节点"限制
@@ -1723,9 +1748,9 @@ pg_sched_tick() {
             [ "$_r1" -gt 100 ] && _r1=100
             [ "$_r2" -gt 100 ] && _r2=100
             PG_CPU_RAW0=$_r0; PG_CPU_RAW1=$_r1; PG_CPU_RAW2=$_r2
-            pg_filt "$PG_LOAD0" "$_r0" "$_F"; PG_LOAD0=$PG_F
-            pg_filt "$PG_LOAD1" "$_r1" "$_F"; PG_LOAD1=$PG_F
-            pg_filt "$PG_LOAD2" "$_r2" "$_F"; PG_LOAD2=$PG_F
+            pg_filt "$PG_LOAD0" "$_r0" "$_F" 0; PG_LOAD0=$PG_F
+            pg_filt "$PG_LOAD1" "$_r1" "$_F" 1; PG_LOAD1=$PG_F
+            pg_filt "$PG_LOAD2" "$_r2" "$_F" 2; PG_LOAD2=$PG_F
             _cld=$PG_LOAD0
             [ "$PG_LOAD1" -gt "$_cld" ] && _cld=$PG_LOAD1
             [ "$PG_LOAD2" -gt "$_cld" ] && _cld=$PG_LOAD2
@@ -1772,9 +1797,30 @@ pg_sched_tick() {
         fi
         [ "$_graw" -gt 100 ] && _graw=100
         PG_GPU_RAW=$_graw
-        pg_filt "$PG_GPU_LOAD" "$_graw" "$_F"; PG_GPU_LOAD=$PG_F
+        # GPU 用独立过滤强度（SCHED_GPU_FILTER，默认 2）：GPU util 是占空比，
+        # 变化快，套 CPU 的强过滤会把升频拖慢。
+        _gf=${SCHED_GPU_FILTER:-2}
+        case "$_gf" in ''|*[!0-9]*) _gf=2 ;; esac
+        [ "$_gf" -gt 10 ] && _gf=10
+        pg_filt "$PG_GPU_LOAD" "$_graw" "$_gf" G; PG_GPU_LOAD=$PG_F
         if [ -n "$PG_GPU_OPPS" ]; then
-            pg_line_pick "$PG_GPU_LOAD" "$PG_GPU_OPPS" "$PG_OFF" "$PG_TIE"
+            # GPU 更积极的两处补偿：
+            #   1) 负载增益：util 是占空比，频率越高占空比越低，形成负反馈；
+            #      映射前把负载放大 SCHED_GPU_GAIN%（默认 120），同占空比给更高频。
+            #   2) 偏移倍率：GPU OPP 有 43 档（步进 10~25MHz），CPU 那样 ±1~2 档
+            #      在 GPU 上几乎没位移；按 SCHED_GPU_OFFSET_SCALE（默认 4）放大。
+            _gg=${SCHED_GPU_GAIN:-120}
+            case "$_gg" in ''|*[!0-9]*) _gg=120 ;; esac
+            [ "$_gg" -lt 100 ] && _gg=100
+            [ "$_gg" -gt 160 ] && _gg=160
+            _gl=$(( PG_GPU_LOAD * _gg / 100 ))
+            [ "$_gl" -gt 100 ] && _gl=100
+            _gs=${SCHED_GPU_OFFSET_SCALE:-4}
+            case "$_gs" in ''|*[!0-9]*) _gs=4 ;; esac
+            [ "$_gs" -lt 1 ] && _gs=1
+            [ "$_gs" -gt 6 ] && _gs=6
+            _goff=$(( PG_OFF * _gs ))
+            pg_line_pick "$_gl" "$PG_GPU_OPPS" "$_goff" "$PG_TIE"
             [ -n "$PG_V" ] && { _tgg=$PG_I; _tng=$PG_N; }
         fi
     fi
