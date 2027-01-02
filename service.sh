@@ -67,6 +67,10 @@ load_conf() {
     SCHED_SLEW_MS=750       # 快方向全量程过渡（ms）：性能/极速升频、省电/均衡降频
     SCHED_SLEW_SLOW_MS=2250 # 慢方向全量程过渡（ms）：省电/均衡升频、性能/极速降频
     SCHED_HOLD_MS=600       # 升频后最短驻留（ms）：0=关闭，0~5000；驻留期内不允许下调
+    SCHED_TOUCH_MS=1200     # 触摸 boost 窗口（ms）：0=关闭，0~3000；触摸中断有新增就刷新窗口
+    SCHED_TOUCH_BOOST=12    # 触摸窗口内的映射负载加成（0~30，百分点；抬起后映射前相加）
+    SCHED_BURST_GAP=22      # 双时间尺度突发阈值：过滤值高出长基线这么多 → 该通道 3 拍快升豁免；0=关闭，0~50
+    SCHED_WAKE_JUMP=40      # 低谷突醒阈值：过滤值≤20 时原始值猛跳这么多 → 直接跳半 + 3 拍快升豁免；0=关闭，0~80
     SCHED_POWERSAVE_STEP=-2
     SCHED_BALANCE_STEP=-1
     SCHED_PERFORMANCE_STEP=1
@@ -182,6 +186,14 @@ load_conf() {
     [ "$SCHED_SLEW_SLOW_MS" -gt 30000 ] && SCHED_SLEW_SLOW_MS=30000
     case "$SCHED_HOLD_MS" in ''|*[!0-9]*) SCHED_HOLD_MS=600 ;; esac
     [ "$SCHED_HOLD_MS" -gt 5000 ] && SCHED_HOLD_MS=5000
+    case "$SCHED_TOUCH_MS" in ''|*[!0-9]*) SCHED_TOUCH_MS=1200 ;; esac
+    [ "$SCHED_TOUCH_MS" -gt 3000 ] && SCHED_TOUCH_MS=3000
+    case "$SCHED_TOUCH_BOOST" in ''|*[!0-9]*) SCHED_TOUCH_BOOST=12 ;; esac
+    [ "$SCHED_TOUCH_BOOST" -gt 30 ] && SCHED_TOUCH_BOOST=30
+    case "$SCHED_BURST_GAP" in ''|*[!0-9]*) SCHED_BURST_GAP=22 ;; esac
+    [ "$SCHED_BURST_GAP" -gt 50 ] && SCHED_BURST_GAP=50
+    case "$SCHED_WAKE_JUMP" in ''|*[!0-9]*) SCHED_WAKE_JUMP=40 ;; esac
+    [ "$SCHED_WAKE_JUMP" -gt 80 ] && SCHED_WAKE_JUMP=80
     case "$SCHED_GPU_FILTER" in ''|*[!0-9]*) SCHED_GPU_FILTER=2 ;; esac
     [ "$SCHED_GPU_FILTER" -gt 10 ] && SCHED_GPU_FILTER=10
     case "$SCHED_GPU_OFFSET" in ''|*[!0-9]*) SCHED_GPU_OFFSET=4 ;; esac
@@ -965,6 +977,9 @@ PG_GRAW_A=; PG_GRAW_B=                   # GPU 原始采样前两拍（中值过
 PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0   # 各通道连续同向趋势计数（带符号）
 PG_TRN_0=0; PG_TRN_1=0; PG_TRN_2=0; PG_TRN_G=0   # 各通道同向累计净变化（带符号；变化点检测用）
 PG_HOLD_0=0; PG_HOLD_1=0; PG_HOLD_2=0; PG_HOLD_G=0   # 各通道升频驻留截止时刻（ms，PG_NOW 同源）
+PG_BASE_0=; PG_BASE_1=; PG_BASE_2=; PG_BASE_G=       # 各通道长窗基线（双时间尺度突发检测）
+PG_BB_0=0; PG_BB_1=0; PG_BB_2=0; PG_BB_G=0           # 各通道剩余突发拍数（>0 时升频用快方向过渡）
+PG_TOUCH_NAME=; PG_TOUCH_LAST=; PG_TOUCH_UNTIL=0     # 触摸中断名 / 上次计数 / boost 窗口截止(ms)
 PG_GPU_UTIL_SRC=                     # GPU 负载节点（探测：MTK GED / 高通 kgsl 等）
 PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=   # 各 CPU 簇 / GPU 当前滑行档索引
 PG_MODE=; PG_OFF=0; PG_TIE=low; PG_SLOWDIR=up; PG_LAST_MS=
@@ -1095,6 +1110,13 @@ pg_probe_caps() {
                /sys/kernel/gpu/gpu_busy; do
         [ -r "$_up" ] && { PG_GPU_UTIL_SRC=$_up; break; }
     done
+
+    # 触摸中断名：/proc/interrupts 里以 touch 开头的字段（MTK 常见 "touch-00"），
+    # 每拍读它的中断计数增量判断「正在摸屏」，做触摸 boost；找不到就留空自动跳过。
+    PG_TOUCH_NAME=
+    if [ -r /proc/interrupts ]; then
+        PG_TOUCH_NAME=$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^touch/) { print $i; exit } }' /proc/interrupts 2>/dev/null)
+    fi
 
     # 调速器基准：记下出厂/用户当前的 governor，守护时只往这个值上还原。
     # 不能硬写 sugov_ext —— 别的机型可能是 schedutil 或别家的私有调速器。
@@ -1308,6 +1330,46 @@ pg_hold() {   # $1=通道 key(0/1/2/G)  $2=目标档  $3=now(ms) → PG_HT(驻�
         eval "_hd=\${PG_HOLD_$1:-0}"
         [ "$3" -lt "$_hd" ] && PG_HT=$_hc
     fi
+    return 0
+}
+
+# 双时间尺度突发 + 低谷突醒（借 WALT burst 思路）：
+#   PG_BASE_<ch>：长窗基线（过滤后负载的慢 EMA，时间常数 ~16 拍≈4.8s）。
+#   突发：过滤值高出基线 ≥ SCHED_BURST_GAP → 记 3 拍突发（PG_BB），并把基线吸附到当前值防连触；
+#         突发期内该通道上升方向改用快方向过渡（豁免慢升）。抖动早被过滤压平，抬不过基线+gap，不会误触。
+#   低谷突醒：过滤值 ≤20（低谷）且原始值比它猛跳 ≥ SCHED_WAKE_JUMP → 直接跳过一半（把慢滤波拖住的
+#         第一拍抬起来），同时记 3 拍突发。阈值大才触发。
+pg_burst() {   # $1=ch  $2=raw  $3=过滤后负载 → PG_BF(新负载) / PG_BB(本拍突发剩余拍数)
+    _ch=$1; _raw=$2; _ld=$3
+    case "$_raw" in ''|*[!0-9]*) _raw=0 ;; esac
+    case "$_ld"  in ''|*[!0-9]*) _ld=0 ;; esac
+    [ "$_raw" -gt 100 ] && _raw=100
+    [ "$_ld"  -gt 100 ] && _ld=100
+    _gap=${SCHED_BURST_GAP:-22}; case "$_gap" in ''|*[!0-9]*) _gap=22 ;; esac
+    [ "$_gap" -gt 50 ] && _gap=50
+    _wj=${SCHED_WAKE_JUMP:-40}; case "$_wj" in ''|*[!0-9]*) _wj=40 ;; esac
+    [ "$_wj" -gt 80 ] && _wj=80
+    eval "_bb=\${PG_BB_$_ch:-0}"
+    [ "$_bb" -gt 0 ] && _bb=$(( _bb - 1 ))
+    eval "_base=\${PG_BASE_$_ch:-}"
+    if [ -z "$_base" ]; then
+        _base=$_ld
+    else
+        # 低谷突醒：仍在低谷却突然大幅起跳
+        if [ "$_wj" -gt 0 ] && [ "$_ld" -le 20 ] && [ $(( _raw - _ld )) -ge "$_wj" ]; then
+            _ld=$(( _ld + (_raw - _ld) / 2 ))
+            _bb=3
+        fi
+        # 长窗基线慢 EMA（+8 四舍五入）
+        _base=$(( (15 * _base + _ld + 8) / 16 ))
+        # 突发：过滤值明显高出基线
+        if [ "$_gap" -gt 0 ] && [ $(( _ld - _base )) -ge "$_gap" ]; then
+            _bb=3
+            _base=$_ld
+        fi
+    fi
+    eval "PG_BASE_$_ch=$_base; PG_BB_$_ch=$_bb"
+    PG_BF=$_ld; PG_BB=$_bb
     return 0
 }
 
@@ -1659,7 +1721,7 @@ pg_screen_wake() {
         echo 1 > "/sys/devices/system/cpu/cpu$_cc/online" 2>/dev/null && _cnt=$(( _cnt + 1 ))
     done
     # 唤醒后过滤/滑行状态清零：第一拍直接按当前负载落到目标
-    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=; PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0; PG_TRN_0=0; PG_TRN_1=0; PG_TRN_2=0; PG_TRN_G=0; PG_HOLD_0=0; PG_HOLD_1=0; PG_HOLD_2=0; PG_HOLD_G=0
+    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=; PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0; PG_TRN_0=0; PG_TRN_1=0; PG_TRN_2=0; PG_TRN_G=0; PG_HOLD_0=0; PG_HOLD_1=0; PG_HOLD_2=0; PG_HOLD_G=0; PG_BASE_0=; PG_BASE_1=; PG_BASE_2=; PG_BASE_G=; PG_BB_0=0; PG_BB_1=0; PG_BB_2=0; PG_BB_G=0; PG_TOUCH_LAST=; PG_TOUCH_UNTIL=0
     PG_CPU_RAW0=0; PG_CPU_RAW1=0; PG_CPU_RAW2=0; PG_GPU_RAW=0
     log sched "亮屏恢复：$_cnt 颗小核上线，交回线性调度"
 }
@@ -1699,6 +1761,9 @@ pg_screen_tick() {
 #   load_hist 每拍记一行 6 值：簇0瞬时 簇1瞬时 GPU瞬时 | 簇0过滤 簇1过滤 GPU过滤
 #   SCHED_FILTER=0..10（0=直通；死区 + 对称慢 EMA，连续同向 ≥3 拍且累计净变达阈值才加速）；GPU 另有 SCHED_GPU_FILTER 与 SCHED_GPU_OFFSET（仅性能/极速生效）
 #   SCHED_HOLD_MS：升频后最短驻留（ms），驻留期内只许升不许降（interactive hispeed 驻留 / boost hold 思路），0=关闭
+#   触摸 boost：/proc/interrupts 的 touch 中断有新增 → SCHED_TOUCH_MS 窗口内映射负载 +SCHED_TOUCH_BOOST
+#   双时间尺度突发 / 低谷突醒（pg_burst）：过滤值高出长基线 ≥ SCHED_BURST_GAP、或低谷(≤20)原始值猛跳 ≥ SCHED_WAKE_JUMP
+#     → 该通道记 3 拍突发（PG_BB），突发期内上升方向用快方向过渡（豁免慢升）
 # ============================================================
 pg_sched_tick() {
     # 熄屏检测放最前面：它不受"有没有 cpufreq / GPU 节点"限制
@@ -1736,6 +1801,10 @@ pg_sched_tick() {
     case "$_F" in ''|*[!0-9]*) _F=3 ;; esac
     [ "$_F" -gt 10 ] && _F=10
 
+    # ---- 触摸 boost 窗口状态（计数随 /proc/stat 的同一次 awk 取回，零额外 fork）----
+    _tboost=0
+    pg_now_ms; _tnow=$PG_MS
+
     # ---- CPU 负载：簇均 util（单核≥85% 时用该核 util 代表簇）→ EMA 过滤 ----
     _cld=
     if [ "$PG_HAS_CPUFREQ" = "1" ]; then
@@ -1744,7 +1813,7 @@ pg_sched_tick() {
         _c2=${PG_CL2%% *}; case "$_c2" in ''|*[!0-9]*) _c2=9999 ;; esac
         [ "$_c2" -lt "$_c1" ] && _c2=$_c1
         [ -f "$RUN/cpu_prev" ] || : > "$RUN/cpu_prev" 2>/dev/null
-        set -- $(awk -v c1="$_c1" -v c2="$_c2" -v pf="$RUN/cpu_prev" '
+        set -- $(awk -v c1="$_c1" -v c2="$_c2" -v pf="$RUN/cpu_prev" -v tn="$PG_TOUCH_NAME" '
             function add(i, t, d, u) {
                 if (t <= 0 || d < 0) return
                 u = (t - d) * 100 / t
@@ -1765,15 +1834,33 @@ pg_sched_tick() {
                 if (idx in pt) add(idx, tot - pt[idx], idl - pi[idx])
                 snap = snap sprintf("%d %d %d\n", idx, tot, idl)
             }
+            FILENAME == "/proc/interrupts" {
+                for (i = 1; i <= NF; i++) if ($i == tn) {
+                    for (j = 2; j < i && $j ~ /^[0-9]+$/; j++) tc += $j
+                    break
+                }
+            }
             END {
                 if (s0 > 0 || s1 > 0 || s2 > 0) {
                     u0 = (s0 > 0) ? (s0 - d0) * 100 / s0 : 0
                     u1 = (s1 > 0) ? (s1 - d1) * 100 / s1 : 0
                     u2 = (s2 > 0) ? (s2 - d2) * 100 / s2 : 0
-                    printf "%.0f %.0f %.0f %.0f %.0f %.0f\n", u0, u1, u2, m0, m1, m2
+                    printf "%.0f %.0f %.0f %.0f %.0f %.0f %d\n", u0, u1, u2, m0, m1, m2, tc
                 }
                 printf "%s", snap > pf
-            }' "$RUN/cpu_prev" /proc/stat 2>/dev/null)
+            }' "$RUN/cpu_prev" /proc/stat /proc/interrupts 2>/dev/null)
+        _tcnt=${7:-0}
+        if [ "$PG_HAS_CPUFREQ" = "1" ] && [ -n "$PG_TOUCH_NAME" ] && [ "${SCHED_TOUCH_MS:-0}" -gt 0 ]; then
+            case "$_tcnt" in ''|*[!0-9]*) _tcnt=0 ;; esac
+            if [ -n "$PG_TOUCH_LAST" ] && [ "$_tcnt" -gt "$PG_TOUCH_LAST" ]; then
+                PG_TOUCH_UNTIL=$(( _tnow + SCHED_TOUCH_MS ))
+            fi
+            PG_TOUCH_LAST=$_tcnt
+        fi
+        if [ "${SCHED_TOUCH_MS:-0}" -gt 0 ] && [ "$_tnow" -lt "${PG_TOUCH_UNTIL:-0}" ]; then
+            _tboost=${SCHED_TOUCH_BOOST:-12}
+            case "$_tboost" in ''|*[!0-9]*) _tboost=0 ;; esac
+        fi
         if [ -n "${1:-}" ]; then
             _u0=$1; _u1=$2; _u2=$3; _m0=$4; _m1=$5; _m2=$6
             # 每簇瞬时负载：簇均 util，单核≥85% 用该簇最高单核 util 代表簇（防单核满载被平均稀释）
@@ -1787,6 +1874,10 @@ pg_sched_tick() {
             pg_filt "$PG_LOAD0" "$_r0" "$_F" 0; PG_LOAD0=$PG_F
             pg_filt "$PG_LOAD1" "$_r1" "$_F" 1; PG_LOAD1=$PG_F
             pg_filt "$PG_LOAD2" "$_r2" "$_F" 2; PG_LOAD2=$PG_F
+            # 双时间尺度突发 / 低谷突醒（改写负载 + 标记快升豁免）
+            pg_burst 0 "$_r0" "$PG_LOAD0"; PG_LOAD0=$PG_BF
+            pg_burst 1 "$_r1" "$PG_LOAD1"; PG_LOAD1=$PG_BF
+            pg_burst 2 "$_r2" "$PG_LOAD2"; PG_LOAD2=$PG_BF
             _cld=$PG_LOAD0
             [ "$PG_LOAD1" -gt "$_cld" ] && _cld=$PG_LOAD1
             [ "$PG_LOAD2" -gt "$_cld" ] && _cld=$PG_LOAD2
@@ -1801,6 +1892,11 @@ pg_sched_tick() {
             [ -n "$_ops" ] || continue
             eval "_cldn=\$PG_LOAD${_ci}"
             [ -z "$_cldn" ] && _cldn=$_cld
+            # 触摸 boost：窗口内映射负载整体抬 SCHED_TOUCH_BOOST 个百分点（封顶 100）
+            if [ "$_tboost" -gt 0 ]; then
+                _cldn=$(( _cldn + _tboost ))
+                [ "$_cldn" -gt 100 ] && _cldn=100
+            fi
             pg_line_pick "$_cldn" "$_ops" "$PG_OFF" "$PG_TIE"
             [ -n "$PG_V" ] || continue
             eval "_tg${_ci}=\$PG_I; _tn${_ci}=\$PG_N"
@@ -1839,6 +1935,7 @@ pg_sched_tick() {
         case "$_gf" in ''|*[!0-9]*) _gf=2 ;; esac
         [ "$_gf" -gt 10 ] && _gf=10
         pg_filt "$PG_GPU_LOAD" "$_graw" "$_gf" G; PG_GPU_LOAD=$PG_F
+        pg_burst G "$_graw" "$PG_GPU_LOAD"; PG_GPU_LOAD=$PG_BF
         if [ -n "$PG_GPU_OPPS" ]; then
             # GPU 线不做负载放大，直接按过滤后的 util 0~100 映射；
             # 档位偏移是 GPU 自己的独立项 SCHED_GPU_OFFSET（默认 4 档），
@@ -1851,7 +1948,12 @@ pg_sched_tick() {
                     [ "$_goff" -gt 16 ] && _goff=16
                     ;;
             esac
-            pg_line_pick "$PG_GPU_LOAD" "$PG_GPU_OPPS" "$_goff" "$PG_TIE"
+            _gldn=$PG_GPU_LOAD
+            if [ "$_tboost" -gt 0 ]; then
+                _gldn=$(( _gldn + _tboost ))
+                [ "$_gldn" -gt 100 ] && _gldn=100
+            fi
+            pg_line_pick "$_gldn" "$PG_GPU_OPPS" "$_goff" "$PG_TIE"
             [ -n "$PG_V" ] && { _tgg=$PG_I; _tng=$PG_N; }
         fi
     fi
@@ -1879,7 +1981,9 @@ pg_sched_tick() {
             [ -n "$_tt" ] || continue
             eval "_tn=\$_tn${_ci}"
             pg_hold "$_ci" "$_tt" "$_now"; _tt=$PG_HT
-            pg_ramp "PG_TG_$_ci" "$_tt" "$_tn" "$_um" "$_dm" "$_dt"
+            eval "_bb2=\${PG_BB_${_ci}:-0}"
+            if [ "$_bb2" -gt 0 ]; then _cu=$SCHED_SLEW_MS; else _cu=$_um; fi
+            pg_ramp "PG_TG_$_ci" "$_tt" "$_tn" "$_cu" "$_dm" "$_dt"
             eval "_ops=\$PG_CL${_ci}_OPPS"
             pg_opp_val "$_ops" "$PG_SI"
             [ -n "$PG_V" ] || continue
@@ -1891,7 +1995,9 @@ pg_sched_tick() {
         if [ -n "$_tgg" ]; then
             _gt2=$_tgg
             pg_hold G "$_gt2" "$_now"; _gt2=$PG_HT
-            pg_ramp "PG_TG_G" "$_gt2" "$_tng" "$_um" "$_dm" "$_dt"
+            _gbb=${PG_BB_G:-0}
+            if [ "$_gbb" -gt 0 ]; then _gu=$SCHED_SLEW_MS; else _gu=$_um; fi
+            pg_ramp "PG_TG_G" "$_gt2" "$_tng" "$_gu" "$_dm" "$_dt"
             pg_opp_val "$PG_GPU_OPPS" "$PG_SI"
             if [ -n "$PG_V" ]; then
                 pg_gpu_apply "$(( PG_V * 1000000 ))" 0
