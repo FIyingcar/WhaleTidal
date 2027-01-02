@@ -66,6 +66,7 @@ load_conf() {
     SCHED_GPU_OFFSET=4      # GPU 档位偏移 0~16（只在性能/极速档生效；省电/均衡不偏移）
     SCHED_SLEW_MS=750       # 快方向全量程过渡（ms）：性能/极速升频、省电/均衡降频
     SCHED_SLEW_SLOW_MS=2250 # 慢方向全量程过渡（ms）：省电/均衡升频、性能/极速降频
+    SCHED_HOLD_MS=600       # 升频后最短驻留（ms）：0=关闭，0~5000；驻留期内不允许下调
     SCHED_POWERSAVE_STEP=-2
     SCHED_BALANCE_STEP=-1
     SCHED_PERFORMANCE_STEP=1
@@ -179,6 +180,8 @@ load_conf() {
     case "$SCHED_SLEW_SLOW_MS" in ''|*[!0-9]*) SCHED_SLEW_SLOW_MS=2250 ;; esac
     [ "$SCHED_SLEW_SLOW_MS" -lt 100 ] && SCHED_SLEW_SLOW_MS=100
     [ "$SCHED_SLEW_SLOW_MS" -gt 30000 ] && SCHED_SLEW_SLOW_MS=30000
+    case "$SCHED_HOLD_MS" in ''|*[!0-9]*) SCHED_HOLD_MS=600 ;; esac
+    [ "$SCHED_HOLD_MS" -gt 5000 ] && SCHED_HOLD_MS=5000
     case "$SCHED_GPU_FILTER" in ''|*[!0-9]*) SCHED_GPU_FILTER=2 ;; esac
     [ "$SCHED_GPU_FILTER" -gt 10 ] && SCHED_GPU_FILTER=10
     case "$SCHED_GPU_OFFSET" in ''|*[!0-9]*) SCHED_GPU_OFFSET=4 ;; esac
@@ -960,6 +963,8 @@ PG_CPU_RAW0=0; PG_CPU_RAW1=0; PG_CPU_RAW2=0   # 各簇瞬时负载（波形用�
 PG_GPU_LOAD=; PG_GPU_RAW=0           # GPU 过滤后 / 瞬时负载（三拍中值）
 PG_GRAW_A=; PG_GRAW_B=                   # GPU 原始采样前两拍（中值过滤用）
 PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0   # 各通道连续同向趋势计数（带符号）
+PG_TRN_0=0; PG_TRN_1=0; PG_TRN_2=0; PG_TRN_G=0   # 各通道同向累计净变化（带符号；变化点检测用）
+PG_HOLD_0=0; PG_HOLD_1=0; PG_HOLD_2=0; PG_HOLD_G=0   # 各通道升频驻留截止时刻（ms，PG_NOW 同源）
 PG_GPU_UTIL_SRC=                     # GPU 负载节点（探测：MTK GED / 高通 kgsl 等）
 PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=   # 各 CPU 簇 / GPU 当前滑行档索引
 PG_MODE=; PG_OFF=0; PG_TIE=low; PG_SLOWDIR=up; PG_LAST_MS=
@@ -1242,39 +1247,67 @@ pg_cpu_lock() {   # $1=集群成员  $2=目标频率（已 snap 到 OPP）
 #   死区 dead = (F+1)/3：|本次-旧| ≤ dead 的微小纹波不跟（F=10 时 ±3% 内不动）
 #   其余无论幅度多大都走同一档 EMA (旧×F + 新)/(F+1) 四舍五入——不再有「大跳变走快道」，
 #   剧烈抖动（20↔85 来回）也只按 1/11 慢慢挪，不会一拍一个尖峰。
-#   只有「连续同向 ≥5 拍」的持续变化（真实升/降负载）才逐步加速：
-#       有效权重 F//3（F=10→3，每拍 ~1/4 差距），回到抖动/持平立即复位到 F。
+#   趋势确认（借 CUSUM 变化点检测的思路）：PG_TRN 累计「同向」的净变化（方向翻转即清零），
+#   只有「连续同向 ≥3 拍 且 累计净变 ≥ dead*4」或「连续同向 ≥6 拍」才认为负载真在朝一个方向走，
+#   有效权重降为 F//3（F=10→3，每拍 ~1/4 差距）；方向一翻转或进死区立即清零复位到 F。
+#   来回抖动每次反向把累计清零，永远够不到确认线 —— 抖不穿；真实阶跃/斜坡 3 拍就能确认。
 #   每通道一个带符号趋势计数 PG_TRD_<通道>：正=连续上升拍数，负=连续下降拍数。
 pg_filt() {   # $1=上一次过滤值(可空)  $2=本拍瞬时值  $3=F(0=直通)  $4=通道标记(0/1/2/G) → PG_F
     _rv=$2
     case "$_rv" in ''|*[!0-9]*) _rv=0 ;; esac
     [ "$_rv" -gt 100 ] && _rv=100
     _ch=${4:-X}
-    if [ -z "$1" ]; then PG_F=$_rv; eval "PG_TRD_$_ch=0"; return 0; fi
+    if [ -z "$1" ]; then PG_F=$_rv; eval "PG_TRD_$_ch=0; PG_TRN_$_ch=0"; return 0; fi
     _fw=${3:-3}
     case "$_fw" in ''|*[!0-9]*) _fw=3 ;; esac
-    if [ "$_fw" -le 0 ]; then PG_F=$_rv; eval "PG_TRD_$_ch=0"; return 0; fi
+    if [ "$_fw" -le 0 ]; then PG_F=$_rv; eval "PG_TRD_$_ch=0; PG_TRN_$_ch=0"; return 0; fi
     [ "$_fw" -gt 10 ] && _fw=10
     _dead=$(( (_fw + 1) / 3 ))
     eval "_trd=\${PG_TRD_$_ch:-0}"
-    _fd=$(( _rv - $1 )); [ "$_fd" -lt 0 ] && _fd=$(( -_fd ))
+    eval "_trn=\${PG_TRN_$_ch:-0}"
+    _d=$(( _rv - $1 ))
+    _fd=$_d; [ "$_fd" -lt 0 ] && _fd=$(( -_fd ))
     if [ "$_fd" -le "$_dead" ]; then
-        # 死区：小纹波直接忽略，趋势清零
-        PG_F=$1; _trd=0
+        # 死区：小纹波直接忽略，趋势与累计清零
+        PG_F=$1; _trd=0; _trn=0
     else
-        if [ "$_rv" -gt "$1" ]; then
-            [ "$_trd" -gt 0 ] && _trd=$(( _trd + 1 )) || _trd=1
+        if [ "$_d" -gt 0 ]; then
+            if [ "$_trd" -gt 0 ]; then _trd=$(( _trd + 1 )); else _trd=1; _trn=0; fi
+            if [ "$_trn" -gt 0 ]; then _trn=$(( _trn + _d )); else _trn=$_d; fi
         else
-            [ "$_trd" -lt 0 ] && _trd=$(( _trd - 1 )) || _trd=-1
+            if [ "$_trd" -lt 0 ]; then _trd=$(( _trd - 1 )); else _trd=-1; _trn=0; fi
+            if [ "$_trn" -lt 0 ]; then _trn=$(( _trn + _d )); else _trn=$_d; fi
         fi
+        _an=$_trn; [ "$_an" -lt 0 ] && _an=$(( -_an ))
+        _at=$_trd; [ "$_at" -lt 0 ] && _at=$(( -_at ))
+        _thr=$(( _dead * 4 )); [ "$_thr" -lt 6 ] && _thr=6
         _fe=$_fw
-        if [ "$_trd" -ge 5 ] || [ "$_trd" -le -5 ]; then
+        if { [ "$_at" -ge 3 ] && [ "$_an" -ge "$_thr" ]; } || [ "$_at" -ge 6 ]; then
             _fe=$(( _fw / 3 )); [ "$_fe" -lt 1 ] && _fe=1
         fi
         PG_F=$(( ($1 * _fe + _rv + (_fe + 1) / 2) / (_fe + 1) ))
         [ "$PG_F" -gt 100 ] && PG_F=100
     fi
-    eval "PG_TRD_$_ch=$_trd"
+    eval "PG_TRD_$_ch=$_trd; PG_TRN_$_ch=$_trn"
+    return 0
+}
+
+# 升频驻留（借 interactive 的 hispeed 驻留 / boost hold 思路）：
+#   目标高于当前滑行档 → 刷新该通道驻留截止 = now + SCHED_HOLD_MS；
+#   驻留未到期且目标低于当前档 → 压住不降（输出当前档）；只拦下降不拦上升。
+pg_hold() {   # $1=通道 key(0/1/2/G)  $2=目标档  $3=now(ms) → PG_HT(驻留后的目标)
+    PG_HT=$2
+    _hms=${SCHED_HOLD_MS:-600}
+    case "$_hms" in ''|*[!0-9]*) _hms=600 ;; esac
+    [ "$_hms" -gt 0 ] || return 0
+    eval "_hc=\${PG_TG_$1:-}"
+    [ -n "$_hc" ] || return 0
+    if [ "$2" -gt "$_hc" ]; then
+        eval "PG_HOLD_$1=\$(( $3 + _hms ))"
+    elif [ "$2" -lt "$_hc" ]; then
+        eval "_hd=\${PG_HOLD_$1:-0}"
+        [ "$3" -lt "$_hd" ] && PG_HT=$_hc
+    fi
     return 0
 }
 
@@ -1626,7 +1659,7 @@ pg_screen_wake() {
         echo 1 > "/sys/devices/system/cpu/cpu$_cc/online" 2>/dev/null && _cnt=$(( _cnt + 1 ))
     done
     # 唤醒后过滤/滑行状态清零：第一拍直接按当前负载落到目标
-    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=; PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0
+    PG_LOAD0=; PG_LOAD1=; PG_LOAD2=; PG_GPU_LOAD=; PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=; PG_TRD_0=0; PG_TRD_1=0; PG_TRD_2=0; PG_TRD_G=0; PG_TRN_0=0; PG_TRN_1=0; PG_TRN_2=0; PG_TRN_G=0; PG_HOLD_0=0; PG_HOLD_1=0; PG_HOLD_2=0; PG_HOLD_G=0
     PG_CPU_RAW0=0; PG_CPU_RAW1=0; PG_CPU_RAW2=0; PG_GPU_RAW=0
     log sched "亮屏恢复：$_cnt 颗小核上线，交回线性调度"
 }
@@ -1664,7 +1697,8 @@ pg_screen_tick() {
 #   滑行：快方向用 SCHED_SLEW_MS、慢方向用 SCHED_SLEW_SLOW_MS（慢方向随档位，见 pg_mode_offset），
 #         每拍 4 个子步逐档推进并写频（按真实间隔算步长），升降都能看到台阶
 #   load_hist 每拍记一行 6 值：簇0瞬时 簇1瞬时 GPU瞬时 | 簇0过滤 簇1过滤 GPU过滤
-#   SCHED_FILTER=0..10（0=直通；死区 + 对称慢 EMA，仅连续同向 ≥5 拍才加速）；GPU 另有 SCHED_GPU_FILTER 与 SCHED_GPU_OFFSET（仅性能/极速生效）
+#   SCHED_FILTER=0..10（0=直通；死区 + 对称慢 EMA，连续同向 ≥3 拍且累计净变达阈值才加速）；GPU 另有 SCHED_GPU_FILTER 与 SCHED_GPU_OFFSET（仅性能/极速生效）
+#   SCHED_HOLD_MS：升频后最短驻留（ms），驻留期内只许升不许降（interactive hispeed 驻留 / boost hold 思路），0=关闭
 # ============================================================
 pg_sched_tick() {
     # 熄屏检测放最前面：它不受"有没有 cpufreq / GPU 节点"限制
@@ -1689,6 +1723,7 @@ pg_sched_tick() {
         pg_mode_offset "$_m"
         # 切档立即生效：清空滑行状态，下一拍直接吸附到新档位的目标
         PG_TG_0=; PG_TG_1=; PG_TG_2=; PG_TG_G=; PG_ACC_PG_TG_0=; PG_ACC_PG_TG_1=; PG_ACC_PG_TG_2=; PG_ACC_PG_TG_G=
+        PG_HOLD_0=0; PG_HOLD_1=0; PG_HOLD_2=0; PG_HOLD_G=0
         if [ "$PG_HAS_UCLAMP" = "1" ] && [ -n "$SCHED_CLAMP_MIN" ]; then
             _cl=
             [ -r /proc/sys/kernel/sched_util_clamp_min ] && IFS= read -r _cl < /proc/sys/kernel/sched_util_clamp_min 2>/dev/null
@@ -1843,6 +1878,7 @@ pg_sched_tick() {
             eval "_tt=\$_tg${_ci}"
             [ -n "$_tt" ] || continue
             eval "_tn=\$_tn${_ci}"
+            pg_hold "$_ci" "$_tt" "$_now"; _tt=$PG_HT
             pg_ramp "PG_TG_$_ci" "$_tt" "$_tn" "$_um" "$_dm" "$_dt"
             eval "_ops=\$PG_CL${_ci}_OPPS"
             pg_opp_val "$_ops" "$PG_SI"
@@ -1853,7 +1889,9 @@ pg_sched_tick() {
             [ "$_ci" = "1" ] && _tf1=$PG_V
         done
         if [ -n "$_tgg" ]; then
-            pg_ramp "PG_TG_G" "$_tgg" "$_tng" "$_um" "$_dm" "$_dt"
+            _gt2=$_tgg
+            pg_hold G "$_gt2" "$_now"; _gt2=$PG_HT
+            pg_ramp "PG_TG_G" "$_gt2" "$_tng" "$_um" "$_dm" "$_dt"
             pg_opp_val "$PG_GPU_OPPS" "$PG_SI"
             if [ -n "$PG_V" ]; then
                 pg_gpu_apply "$(( PG_V * 1000000 ))" 0
