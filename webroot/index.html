@@ -56,6 +56,7 @@ h1 .en{font-size:11px;font-weight:600;color:var(--dim2);letter-spacing:.08em;mar
   font-variant-numeric:tabular-nums;
   background:var(--card2); border:1px solid var(--line); padding:3px 8px; border-radius:8px;
 }
+.ver.hasnew{background:rgba(52,201,138,.16); color:var(--ok); border-color:rgba(52,201,138,.45)}
 
 .tabs{
   position:relative; margin:14px 0 16px; isolation:isolate;
@@ -407,6 +408,16 @@ input:disabled,select:disabled{
       <h2>最近事件</h2>
       <div class="logbox" id="logBox">读取中…</div>
       <div class="hint">模块日志最后几条。</div>
+    </div>
+    <div class="card">
+      <h2>版本与更新</h2>
+      <div class="row"><span class="k">当前版本</span><span class="v" id="updCur">v—</span></div>
+      <div class="row"><span class="k">更新源</span><span class="v" id="updSrc" style="font-size:11.5px;font-weight:500;color:var(--dim)">GitHub Releases</span></div>
+      <div class="hint" id="updBox">点下面按钮检查是否有新版本。管理器里也可以检查更新（module.prop 已写 updateJson）。</div>
+      <div class="btnrow" style="margin-top:12px">
+        <button class="btn" id="updBtn" onclick="checkUpdate()">检查更新</button>
+        <button class="btn ghost" id="updDl" style="display:none" onclick="downloadUpdate()">下载更新包</button>
+      </div>
     </div>
   </section>
 
@@ -1293,12 +1304,149 @@ async function loadSceneHealth(){
 }
 
 // 版本号从 module.prop 读，不再写死在页面里 —— 改版本只改一处
+// 更新检查：更新源按实测连通性排序（本机 raw.githubusercontent.com 被墙，jsDelivr / ghproxy 可通），
+// 前端 fetch 走不通再退到 ksu.exec + busybox wget，最后兜底 GitHub API。
+const UPD = {
+  jsonUrls: [
+    "https://fastly.jsdelivr.net/gh/FIyingcar/WhaleTidal@main/update.json",
+    "https://ghproxy.net/https://raw.githubusercontent.com/FIyingcar/WhaleTidal/main/update.json"
+  ],
+  apiUrl: "https://api.github.com/repos/FIyingcar/WhaleTidal/releases/latest",
+  meta: null, curV: "", curC: 0, busy: false, dlBusy: false
+};
+
 async function loadVer(){
   const el = document.getElementById("verChip");
   if (!el) return;
-  const r = await exec("grep '^version=' " + MOD + "/module.prop 2>/dev/null | cut -d= -f2");
-  const v = (r.stdout || "").trim();
+  const r = await exec("grep -E '^(version|versionCode)=' " + MOD + "/module.prop 2>/dev/null | cut -d= -f2");
+  const parts = (r.stdout || "").trim().split(/\s+/).filter(Boolean);
+  const v = parts[0] || "";
+  UPD.curV = v;
+  UPD.curC = parseInt(parts[1] || "0", 10) || 0;
   el.textContent = v || "v?";
+  const cur = document.getElementById("updCur");
+  if (cur) cur.textContent = v || "v—";
+}
+
+function updParts(s){
+  return String(s || "").replace(/[^0-9.]/g, "").split(".").map(function(x){ return parseInt(x, 10) || 0; });
+}
+function updCmp(a, b){
+  const A = updParts(a), B = updParts(b), n = Math.max(A.length, B.length);
+  for (let i = 0; i < n; i++){
+    const x = A[i] || 0, y = B[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+function updNewer(m){
+  if (!m || !m.version) return false;
+  const rv = parseInt(m.versionCode || 0, 10) || 0;
+  if (UPD.curC && rv) return rv > UPD.curC;
+  return updCmp(m.version, UPD.curV) > 0;
+}
+async function updGet(url, ms){
+  const ctl = new AbortController();
+  const timer = setTimeout(function(){ try { ctl.abort(); } catch(e){} }, ms || 6500);
+  try {
+    const r = await fetch(url, { cache: "no-store", signal: ctl.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.text();
+  } finally { clearTimeout(timer); }
+}
+async function updWget(url){
+  const r = await exec("B=/data/adb/ksu/bin/busybox; [ -x $B ] || B=busybox; $B wget -q -T 6 -O- '" + url + "' 2>/dev/null");
+  if (r.errno === 0 && r.stdout && r.stdout.indexOf("{") >= 0) return r.stdout;
+  throw new Error("wget 失败");
+}
+function updPick(txt){
+  const d = JSON.parse(txt);
+  if (d && d.version && d.zipUrl)
+    return { version: d.version, versionCode: d.versionCode || 0, zipUrl: d.zipUrl, changelog: d.changelog || "" };
+  if (d && d.tag_name){
+    const a = (d.assets || []).filter(function(x){ return /\.zip$/i.test(x.name || ""); })[0];
+    if (a) return { version: d.tag_name, versionCode: 0, zipUrl: a.browser_download_url, changelog: d.html_url || "" };
+  }
+  throw new Error("格式不对");
+}
+async function updLoad(){
+  const urls = UPD.jsonUrls.concat([UPD.apiUrl]);
+  for (let i = 0; i < urls.length; i++){
+    try { return updPick(await updGet(urls[i])); } catch(e){}
+  }
+  for (let i = 0; i < urls.length; i++){
+    try { return updPick(await updWget(urls[i])); } catch(e){}
+  }
+  throw new Error("更新源不可达");
+}
+async function checkUpdate(silent){
+  if (UPD.busy) return;
+  UPD.busy = true;
+  const btn = document.getElementById("updBtn");
+  const box = document.getElementById("updBox");
+  const dl  = document.getElementById("updDl");
+  if (!silent){ btn.disabled = true; btn.textContent = "检查中…"; box.textContent = "正在连接更新源…"; }
+  try {
+    const m = await updLoad();
+    UPD.meta = m;
+    if (updNewer(m)){
+      box.innerHTML = '发现新版本 <b>' + esc(m.version) + '</b>（当前 ' + esc(UPD.curV) + '）' +
+        (m.changelog ? ' · <a href="' + esc(m.changelog) + '" target="_blank" rel="noopener">更新说明</a>' : '');
+      dl.style.display = "";
+      const vc = document.getElementById("verChip");
+      if (vc){ vc.textContent = UPD.curV + " → " + m.version; vc.classList.add("hasnew"); }
+    } else {
+      box.innerHTML = '已是最新版本 <b>' + esc(UPD.curV || m.version) + '</b>';
+      dl.style.display = "none";
+    }
+  } catch(e){
+    if (!silent) box.innerHTML = '<span class="err">检查失败</span>：更新源不可达，稍后再试。';
+  } finally {
+    UPD.busy = false;
+    if (!silent){ btn.disabled = false; btn.textContent = "检查更新"; }
+  }
+}
+function updQuote(s){ return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+async function downloadUpdate(){
+  const m = UPD.meta;
+  if (!m || !m.zipUrl || UPD.dlBusy) return;
+  UPD.dlBusy = true;
+  const btn = document.getElementById("updDl");
+  const box = document.getElementById("updBox");
+  const name = String(m.zipUrl).split("?")[0].split("/").pop() || "WhaleTidal_update.zip";
+  const mir = "https://ghproxy.net/" + m.zipUrl;
+  const dst = "/sdcard/Download/" + name;
+  btn.disabled = true; btn.textContent = "下载中…";
+  box.textContent = "正在后台下载 " + name + " …";
+  const R = MOD + "/run";
+  const cmd = "B=/data/adb/ksu/bin/busybox; [ -x $B ] || B=busybox; D=/sdcard/Download; mkdir -p $D; R=" + R + "; " +
+    "rm -f $R/upd.done $R/upd.err $D/.wt_dl.zip; " +
+    "( $B wget -q -T 80 -O $D/.wt_dl.zip " + updQuote(mir) + " 2>$R/upd.err " +
+    "|| $B wget -q -T 80 -O $D/.wt_dl.zip " + updQuote(m.zipUrl) + " 2>>$R/upd.err ); " +
+    "rc=$?; [ $rc -eq 0 ] && mv -f $D/.wt_dl.zip " + updQuote(dst) + "; " +
+    "echo $rc > $R/upd.done ) >/dev/null 2>&1 & echo started";
+  await exec(cmd);
+  const t0 = Date.now();
+  while (Date.now() - t0 < 100000){
+    await new Promise(function(r){ setTimeout(r, 1600); });
+    const r = await exec("cat " + R + "/upd.done 2>/dev/null");
+    const rc = (r.stdout || "").trim();
+    if (rc === "") continue;
+    if (rc === "0"){
+      const s = await exec("stat -c %s " + updQuote(dst) + " 2>/dev/null");
+      const kb = Math.round((parseInt((s.stdout || "0").trim(), 10) || 0) / 1024);
+      box.innerHTML = '已下载到 <b>' + esc(dst) + '</b>（' + kb + ' KB）。去管理器 → 模块 → 从本地安装，选中这个 zip 即可完成更新（配置会保留）。';
+      btn.textContent = "重新下载";
+      toast("更新包已下载");
+    } else {
+      box.innerHTML = '<span class="err">下载失败</span>（rc ' + esc(rc) + '）。手动下载：<br><span style="word-break:break-all">' + esc(mir) + '</span>';
+      btn.textContent = "重试下载";
+    }
+    btn.disabled = false; UPD.dlBusy = false;
+    return;
+  }
+  box.innerHTML = '<span class="err">下载超时</span>。手动下载：<br><span style="word-break:break-all">' + esc(mir) + '</span>';
+  btn.disabled = false; btn.textContent = "重试下载"; UPD.dlBusy = false;
 }
 
 // 包一层：任何一条同步异常（节点解析出 NaN、元素被模板改掉找不到）都不该让
@@ -1931,7 +2079,7 @@ loadConf(); setTimeout(renderGameRules, 600);
 // 档位按钮与能力探测：能力表只在启动时变；档位可能被 Scene 或 powercfg 改，定时对表
 document.querySelectorAll(".modebtn").forEach(b => b.addEventListener("click", () => setMode(b.dataset.mode)));
 loadCaps(); loadMode(); loadSceneHealth(); setTimeout(renderLinePreview, 800);
-loadVer();
+loadVer().then(function(){ setTimeout(function(){ if (!document.hidden) checkUpdate(true); }, 1200); });
 refresh(); refreshLog();
 setInterval(loadMode, 6000);
 // 波形只在「调度」页可见时刷，切走或页面隐藏就停，省掉每秒一趟 exec

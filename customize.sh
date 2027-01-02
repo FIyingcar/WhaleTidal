@@ -6,7 +6,7 @@
 # （/data/adb/modules_update/whale_tidal），旧模块目录仍在原位。
 
 ui_print "*******************************"
-ui_print " 鲸潮 Tidal  v1.75"
+ui_print " 鲸潮 Tidal  v1.76"
 ui_print " 作者：鲸鱼娘 · 酷安 @FIyingcar"
 ui_print "*******************************"
 
@@ -33,7 +33,7 @@ fi
 for f in service.sh apply_sys.sh action.sh post-fs-data.sh gen_icons.sh watchdog.sh customize.sh; do
     [ -f "$MODPATH/$f" ] && chmod 755 "$MODPATH/$f" 2>/dev/null
 done
-for f in module.prop config.conf README.md webroot/index.html IconDex.jar NameDex.jar; do
+for f in module.prop config.conf update.json README.md webroot/index.html IconDex.jar NameDex.jar; do
     [ -f "$MODPATH/$f" ] && chmod 644 "$MODPATH/$f" 2>/dev/null
 done
 [ -d "$MODPATH/webroot" ] && chmod 755 "$MODPATH/webroot" 2>/dev/null

@@ -1,4 +1,4 @@
-# 鲸潮调度 Tidal v1.75
+# 鲸潮调度 Tidal v1.76
 
 面向 MT6835 / PKD130（OPPO K12x 系 · ColorOS 15 · Android 15）的四档频率调度模块。
 不依赖 Scene 也能独立工作，Scene 可以通过 `/data/powercfg.sh` 切档。
@@ -467,6 +467,19 @@ HeavyLoad：负载回落提前结束（持续 7s）
   - CPU 分簇、GPU devfreq/kgsl 探测沿用原有；单簇机型 c1/c2 置 9999 全部归簇 0
 - 版本 v1.68
 
+## v1.76 变更（2027-01-02）—— 更新地址 + WebUI 检查更新
+
+- **module.prop 新增 `updateJson`**，KernelSU / Magisk 管理器里能直接检查更新。地址选的是
+  实测连得上的通道：`https://fastly.jsdelivr.net/gh/FIyingcar/WhaleTidal@main/update.json`
+  （本机直连 `raw.githubusercontent.com` 被重置，jsDelivr / ghproxy 镜像才通）
+- 仓库根新增 `update.json`（version / versionCode / zipUrl / changelog），发版时随 Release 一起上传，
+  同时也能走 `/releases/latest/download/update.json`
+- **WebUI 状态页新增「版本与更新」卡片**：打开页面后静默检查一次，也可以手动点「检查更新」；
+  按 versionCode 比较版本，有新版时右上角版本号变成 `v1.76 → v1.77` 高亮；点「下载更新包」
+  后台 `busybox wget` 走镜像下到 `/sdcard/Download/`，完成后提示去管理器里本地安装
+- 更新源三个兜底：jsDelivr → ghproxy 镜像 → GitHub API；前端 fetch 不通自动退到 shell `wget`
+- 版本 v1.76
+
 ## v1.75 变更（2027-01-02）—— 触摸 boost + 双时间尺度突发 + 低谷突醒
 
 - **触摸 boost**（`SCHED_TOUCH_MS` 默认 1200ms 0=关、`SCHED_TOUCH_BOOST` 默认 12 百分点 0~30）：
@@ -571,6 +584,15 @@ Magisk / KernelSU / APatch 刷入 zip，重启。WebUI 在模块卡片里打开�
 - WebUI 点「省电 / 均衡 / 性能 / 极速」
 - 或 `echo fast > /data/adb/modules/whale_tidal/run/sched_mode`
 - 或 Scene 里调 `/data/powercfg.sh`（只能切档，改不了参数）
+
+## 更新
+
+- 管理器里直接点检查更新：`module.prop` 已写 `updateJson`，KernelSU / Magisk 的模块卡片会去读
+- WebUI → 状态 → 版本与更新 → 检查更新（打开页面时也会静默查一次）。有新版时右上角版本号变成
+  `v1.76 → v1.77` 高亮；点「下载更新包」会下到 `/sdcard/Download/`，再去管理器 → 模块 → 从本地安装选中它
+- 更新地址：`https://fastly.jsdelivr.net/gh/FIyingcar/WhaleTidal@main/update.json`
+  （备选 `https://ghproxy.net/https://raw.githubusercontent.com/FIyingcar/WhaleTidal/main/update.json`）
+- 升级只替换模块文件，`config.conf` 由安装脚本自动保留，不用重调参数
 
 ## 日志
 
